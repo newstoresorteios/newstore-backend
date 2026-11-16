@@ -973,14 +973,16 @@ router.get("/kpi-dashboard", async (_req, res) => {
       ),
       q(
         `WITH paid AS (
-           SELECT amount_cents,
+           SELECT user_id,
+                  amount_cents,
                   COALESCE(paid_at, created_at) AS financial_at
              FROM public.payments
             WHERE lower(status) IN ('approved','paid','pago')
          )
          SELECT date_trunc('month', financial_at) AS month,
                 COALESCE(SUM(amount_cents),0)::bigint AS gmv_cents,
-                COUNT(*)::int AS paid_orders
+                COUNT(*)::int AS paid_orders,
+                COUNT(DISTINCT user_id)::int AS unique_buyers
            FROM paid
           WHERE financial_at IS NOT NULL
           GROUP BY 1
@@ -1178,6 +1180,7 @@ router.get("/kpi-dashboard", async (_req, res) => {
         ...row,
         gmv_cents: Number(row.gmv_cents || 0),
         paid_orders: Number(row.paid_orders || 0),
+        unique_buyers: Number(row.unique_buyers || 0),
       })),
       daily_gmv: (dailyResult.rows || []).map((row) => ({
         ...row,
