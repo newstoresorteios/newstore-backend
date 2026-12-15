@@ -95,7 +95,24 @@ export function normalizeEntryInput(body = {}, { partial = false } = {}) {
   const notes = optionalText(body.notes, 1000, "notes_too_long");
   if (notes !== undefined) out.notes = notes;
 
+  if (body.user_id !== undefined) {
+    if (body.user_id === null || body.user_id === "") {
+      out.user_id = null;
+    } else {
+      const userId = Number(body.user_id);
+      if (!Number.isInteger(userId) || userId <= 0) throw new PromoValidationError("invalid_user");
+      out.user_id = userId;
+    }
+  }
+
   return out;
+}
+
+// Termo da busca de clientes enquanto o admin digita. Devolve null se curto demais.
+export function normalizeCustomerSearch(raw) {
+  const term = clean(raw).slice(0, 80);
+  if (term.length < 2) return null;
+  return { term, digits: term.replace(/\D/g, "") };
 }
 
 // Iniciais para a grade publica (nunca expoe nome completo, e-mail ou telefone).
@@ -155,6 +172,8 @@ export const PROMO_ERROR_MESSAGES = {
   invalid_email: "E-mail inválido.",
   invalid_phone: "Telefone inválido.",
   invalid_cpf: "CPF deve ter 11 dígitos.",
+  invalid_user: "Cadastro de cliente inválido.",
+  user_not_found: "Cadastro de cliente não encontrado.",
   notes_too_long: "A observação é muito longa.",
   number_count_below_used: "Existem números atribuídos acima do novo tamanho da grade.",
   draw_not_found: "Sorteio promocional não encontrado.",

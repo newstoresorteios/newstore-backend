@@ -176,3 +176,82 @@ test("migration 036 e idempotente e isolada de draws/numbers", async () => {
   assert.match(sql, /UNIQUE \(promo_draw_id, n\)/);
   assert.doesNotMatch(sql, /ALTER TABLE public\.(draws|numbers|users)/);
 });
+
+test("normalizeEntryInput aceita user_id e normalizeCustomerSearch exige 2+ caracteres", async () => {
+  const { normalizeCustomerSearch } = await import("../src/services/promoDraws.js");
+  assert.equal(normalizeEntryInput({ customer_name: "A", user_id: "12" }).user_id, 12);
+  assert.equal(normalizeEntryInput({ customer_name: "A", user_id: null }).user_id, null);
+  assert.throws(() => normalizeEntryInput({ customer_name: "A", user_id: 0 }), { code: "invalid_user" });
+  assert.equal(normalizeCustomerSearch("j"), null);
+  assert.deepEqual(normalizeCustomerSearch(" (11) 9123 "), { term: "(11) 9123", digits: "119123" });
+});
+
+test("searchCustomers: termo curto nao consulta; termo valido busca e mapeia campos", async () => {
+  const calls = [];
+  const handlers = createPromoAdminHandlers({
+    query: async (sql, params) => {
+      calls.push({ sql: sql.replace(/\s+/g, " "), params });
+      return { rows: [{ id: "5", name: "João Pedro", email: "jp@x.com", phone: "11999990000", cpf: "12345678909" }] };
+    },
+    getPool: async () => { throw new Error("nao deveria abrir transacao"); },
+  });
+
+  let res = responseRecorder();
+  await handlers.searchCustomers({ query: { q: "j" } }, res);
+  assert.deepEqual(res.body, { ok: true, customers: [] });
+  assert.equal(calls.length, 0);
+
+  res = responseRecorder();
+  await handlers.searchCustomers({ query: { q: "joão" } }, res);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].sql, /FROM public\.users/);
+  assert.match(calls[0].sql, /LIMIT 8/);
+  assert.equal(calls[0].params[0], "%joão%");
+  assert.equal(calls[0].params[1], null); // sem digitos suficientes
+  assert.deepEqual(res.body.customers[0], {
+    id: 5, name: "João Pedro", email: "jp@x.com", phone: "11999990000", cpf: "12345678909",
+  });
+  // nunca devolve campos sensiveis alem dos necessarios
+  assert.deepEqual(Object.keys(res.body.customers[0]).sort(), ["cpf", "email", "id", "name", "phone"]);
+});
+
+test("addEntry grava user_id e trata usuario inexistente (FK)", async () => {
+  const inserted = [];
+  const mk = (failFk) => createPromoAdminHandlers({
+    query: async () => ({ rows: [] }),
+    getPool: async () => ({
+      connect: async () => ({
+        async query(sql, params = []) {
+          const s = sql.replace(/\s+/g, " ").trim();
+          if (["BEGIN", "COMMIT", "ROLLBACK"].includes(s)) return { rows: [] };
+          if (s.includes("FOR UPDATE")) return { rows: [{ id: 1, number_count: 100 }] };
+          if (s.startsWith("INSERT")) {
+            if (failFk) { const e = new Error("fk"); e.code = "23503"; throw e; }
+            inserted.push(params);
+            return { rows: [{ id: 1, n: params[1] }] };
+          }
+          throw new Error(`unexpected: ${s}`);
+        },
+        release() {},
+      }),
+    }),
+  });
+
+  let res = responseRecorder();
+  await mk(false).addEntry({ params: { id: "1" }, body: { customer_name: "JP", n: 35, user_id: 77 } }, res);
+  assert.equal(res.statusCode, 201);
+  assert.equal(inserted[0][7], 77);
+
+  res = responseRecorder();
+  await mk(true).addEntry({ params: { id: "1" }, body: { customer_name: "JP", n: 35, user_id: 999999 } }, res);
+  assert.equal(res.statusCode, 400);
+  assert.equal(res.body.error, "user_not_found");
+});
+
+test("migration 037 e idempotente e so toca a tabela promocional", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const sql = await readFile(new URL("../src/migrations/037_promo_entries_user_link.sql", import.meta.url), "utf8");
+  assert.match(sql, /ADD COLUMN IF NOT EXISTS user_id/);
+  assert.match(sql, /ON DELETE SET NULL/);
+  assert.doesNotMatch(sql, /ALTER TABLE public\.users/);
+});
