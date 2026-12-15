@@ -7,6 +7,7 @@ import {
   PromoValidationError,
   firstFreeNumber,
   normalizeDrawInput,
+  normalizeCustomerSearch,
   normalizeEntryInput,
 } from "../services/promoDraws.js";
 
@@ -15,7 +16,7 @@ router.use(requireAuth, requireAdmin);
 
 const DRAW_COLUMNS = "id, name, prize, description, number_count, status, created_at, updated_at";
 const ENTRY_COLUMNS =
-  "id, promo_draw_id, n, customer_name, email, phone, cpf, notes, created_at, updated_at";
+  "id, promo_draw_id, n, user_id, customer_name, email, phone, cpf, notes, created_at, updated_at";
 
 function sendError(res, status, code) {
   return res.status(status).json({
@@ -33,6 +34,7 @@ function parseId(value) {
 function handleFailure(res, error, label) {
   if (error instanceof PromoValidationError) return sendError(res, 400, error.code);
   if (error?.code === "23505") return sendError(res, 409, "number_taken");
+  if (error?.code === "23503") return sendError(res, 400, "user_not_found");
   if (error?.code === "42P01") {
     return res.status(503).json({
       ok: false,
@@ -66,6 +68,40 @@ export function createPromoAdminHandlers({ query: runQuery = query, getPool: poo
       client.release();
     }
   }
+
+  // Busca de clientes cadastrados (autocomplete). Nome, e-mail, telefone ou CPF.
+  const searchCustomers = async (req, res) => {
+    const search = normalizeCustomerSearch(req.query.q);
+    if (!search) return res.json({ ok: true, customers: [] });
+    try {
+      const like = `%${search.term}%`;
+      const digitsLike = search.digits.length >= 3 ? `%${search.digits}%` : null;
+      const { rows } = await runQuery(
+        `SELECT id, name, email, phone, cpf
+           FROM public.users
+          WHERE name ILIKE $1
+             OR email ILIKE $1
+             OR ($2::text IS NOT NULL AND (
+                  regexp_replace(COALESCE(phone, ''), '\\D', '', 'g') LIKE $2
+                  OR cpf LIKE $2))
+          ORDER BY (name ILIKE $3) DESC, name ASC
+          LIMIT 8`,
+        [like, digitsLike, `${search.term}%`]
+      );
+      return res.json({
+        ok: true,
+        customers: rows.map((r) => ({
+          id: Number(r.id),
+          name: r.name || "",
+          email: r.email || "",
+          phone: r.phone || "",
+          cpf: r.cpf || "",
+        })),
+      });
+    } catch (error) {
+      return handleFailure(res, error, "search_customers");
+    }
+  };
 
   const listDraws = async (_req, res) => {
     try {
@@ -203,10 +239,10 @@ export function createPromoAdminHandlers({ query: runQuery = query, getPool: poo
 
         const inserted = await client.query(
           `INSERT INTO public.promo_draw_entries
-             (promo_draw_id, n, customer_name, email, phone, cpf, notes)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)
+             (promo_draw_id, n, customer_name, email, phone, cpf, notes, user_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
            RETURNING ${ENTRY_COLUMNS}`,
-          [drawId, n, data.customer_name, data.email ?? null, data.phone ?? null, data.cpf ?? null, data.notes ?? null]
+          [drawId, n, data.customer_name, data.email ?? null, data.phone ?? null, data.cpf ?? null, data.notes ?? null, data.user_id ?? null]
         );
         return { entry: inserted.rows[0] };
       });
@@ -271,11 +307,12 @@ export function createPromoAdminHandlers({ query: runQuery = query, getPool: poo
     }
   };
 
-  return { listDraws, getDraw, createDraw, updateDraw, deleteDraw, addEntry, updateEntry, deleteEntry };
+  return { searchCustomers, listDraws, getDraw, createDraw, updateDraw, deleteDraw, addEntry, updateEntry, deleteEntry };
 }
 
 const handlers = createPromoAdminHandlers();
 
+router.get("/customers/search", handlers.searchCustomers);
 router.get("/", handlers.listDraws);
 router.post("/", handlers.createDraw);
 router.get("/:id", handlers.getDraw);
