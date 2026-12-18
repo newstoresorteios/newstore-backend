@@ -101,6 +101,17 @@ function interpretMovement(row) {
     };
   }
 
+  if (eventType === "ADMIN_NUMBER_REMOVAL") {
+    return {
+      movement_type: "ADMIN_NUMBER_REMOVAL",
+      movement_label: "Estorno de número removido",
+      origin_label: "Remoção de número pelo administrador",
+      description: meta.reason
+        ? `Número ${meta.number ?? ""} removido pelo administrador. Motivo: ${meta.reason}`
+        : "Crédito estornado pela remoção de um número atribuído",
+    };
+  }
+
   if (eventType === "ADMIN_BALANCE_ADJUSTMENT" && deltaCents > 0) {
     return {
       movement_type: "ADMIN_BALANCE_CREDIT",

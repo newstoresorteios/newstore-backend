@@ -6,6 +6,13 @@ import { query, getPool } from "../db.js";
 import { requireAuth, requireAdmin } from "../middleware/auth.js";
 import { creditCouponOnApprovedPayment } from "../services/couponBalance.js";
 import { closeDrawIfSoldOut } from "../services/drawLifecycle.js";
+import {
+  REMOVAL_ERROR_MESSAGES,
+  RemovalError,
+  listUserDrawNumbers,
+  normalizeRemovalInput,
+  removeAssignedNumber,
+} from "../services/drawNumberRemoval.js";
 
 const router = express.Router();
 
@@ -688,6 +695,81 @@ router.post("/:id/assign-numbers", async (req, res, next) => {
     next(e);
   } finally {
     client.release();
+  }
+});
+
+/* =============== NÚMEROS DO CLIENTE NO SORTEIO / REMOÇÃO =============== */
+
+function sendRemovalError(res, error, label) {
+  if (error instanceof RemovalError) {
+    return res.status(error.status).json({
+      error: error.code,
+      message: REMOVAL_ERROR_MESSAGES[error.code] || REMOVAL_ERROR_MESSAGES.server_error,
+      details: error.details || undefined,
+    });
+  }
+  if (error?.code === "42P01") {
+    return res.status(503).json({
+      error: "removal_migration_pending",
+      message: "Migration 038_draw_number_removals.sql ainda não foi aplicada.",
+    });
+  }
+  console.error(`[adminUsers] ${label} failed`, error?.code || null, error?.message || error);
+  return res.status(500).json({ error: "server_error", message: REMOVAL_ERROR_MESSAGES.server_error });
+}
+
+/**
+ * GET /api/admin/users/:id/numbers?draw_id=
+ * Números do cliente no sorteio, com origem (cortesia/admin/compra), estorno
+ * estimado e histórico de remoções.
+ */
+router.get("/:id/numbers", async (req, res) => {
+  try {
+    const userId = Number(req.params.id);
+    const drawId = Number(req.query.draw_id);
+    if (!Number.isInteger(userId) || userId <= 0) throw new RemovalError("invalid_user_id");
+    if (!Number.isInteger(drawId) || drawId <= 0) throw new RemovalError("invalid_draw_id");
+    const data = await listUserDrawNumbers({ query }, { userId, drawId });
+    res.json({ ok: true, ...data });
+  } catch (error) {
+    sendRemovalError(res, error, "list_numbers");
+  }
+});
+
+/**
+ * POST /api/admin/users/:id/remove-number
+ * body: { draw_id, n, reason }   (reason obrigatório)
+ * - devolve o número à grade;
+ * - se o número gerou saldo, estorna do saldo do cliente; cortesia só libera;
+ * - registra quem/quando/motivo em draw_number_removals.
+ */
+router.post("/:id/remove-number", async (req, res) => {
+  let client;
+  try {
+    const input = normalizeRemovalInput(req.body || {}, { userId: req.params.id });
+
+    const pool = await getPool();
+    client = await pool.connect();
+
+    const adminRow = req.user?.id
+      ? (await client.query(`SELECT id, name, email FROM public.users WHERE id = $1`, [req.user.id])).rows[0]
+      : null;
+    const admin = { id: req.user?.id ?? null, name: adminRow?.name ?? null, email: adminRow?.email ?? null };
+
+    await client.query("BEGIN");
+    let result;
+    try {
+      result = await removeAssignedNumber(client, { ...input, admin });
+      await client.query("COMMIT");
+    } catch (e) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw e;
+    }
+    res.json({ ok: true, ...result });
+  } catch (error) {
+    sendRemovalError(res, error, "remove_number");
+  } finally {
+    client?.release();
   }
 });
 
