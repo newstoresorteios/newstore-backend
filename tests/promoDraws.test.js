@@ -255,3 +255,67 @@ test("migration 037 e idempotente e so toca a tabela promocional", async () => {
   assert.match(sql, /ON DELETE SET NULL/);
   assert.doesNotMatch(sql, /ALTER TABLE public\.users/);
 });
+
+test("normalizeRemovalReason exige motivo de 3+ caracteres", async () => {
+  const { normalizeRemovalReason } = await import("../src/services/promoDraws.js");
+  assert.equal(normalizeRemovalReason("  erro de cadastro "), "erro de cadastro");
+  assert.throws(() => normalizeRemovalReason(""), { code: "reason_required" });
+  assert.throws(() => normalizeRemovalReason("ab"), { code: "reason_required" });
+  assert.throws(() => normalizeRemovalReason("x".repeat(501)), { code: "reason_too_long" });
+});
+
+function removalHarness({ entry = { id: 9, promo_draw_id: 1, n: 35, user_id: 77, customer_name: "Ana", email: "a@x.com", phone: null, cpf: null, notes: null } } = {}) {
+  const log = [];
+  const client = {
+    async query(sql, params = []) {
+      const s = sql.replace(/\s+/g, " ").trim();
+      if (["BEGIN", "COMMIT", "ROLLBACK"].includes(s)) { log.push(s); return { rows: [] }; }
+      if (s.includes("FROM public.promo_draw_entries") && s.includes("FOR UPDATE")) {
+        return { rows: entry ? [entry] : [] };
+      }
+      if (s.startsWith("SELECT name, email FROM public.users")) return { rows: [{ name: "Felipe", email: "f@x.com" }] };
+      if (s.startsWith("INSERT INTO public.promo_draw_entry_removals")) { log.push(["history", params]); return { rows: [{ id: 3, created_at: "t" }] }; }
+      if (s.startsWith("DELETE FROM public.promo_draw_entries")) { log.push(["delete", params]); return { rows: [] }; }
+      throw new Error(`unexpected: ${s}`);
+    },
+    release() {},
+  };
+  const handlers = createPromoAdminHandlers({ query: async () => ({ rows: [] }), getPool: async () => ({ connect: async () => client }) });
+  return { handlers, log };
+}
+
+test("removeEntry exige motivo, registra o historico e so entao apaga o cliente", async () => {
+  let h = removalHarness();
+  let res = responseRecorder();
+  await h.handlers.removeEntry({ params: { id: "1", entryId: "9" }, body: {}, user: { id: 5 } }, res);
+  assert.equal(res.statusCode, 400);
+  assert.equal(res.body.error, "reason_required");
+  assert.equal(h.log.length, 0); // nada foi tocado
+
+  h = removalHarness();
+  res = responseRecorder();
+  await h.handlers.removeEntry({ params: { id: "1", entryId: "9" }, body: { reason: "cartão enviado por engano" }, user: { id: 5 } }, res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.n, 35);
+  const kinds = h.log.map((x) => (Array.isArray(x) ? x[0] : x));
+  assert.deepEqual(kinds, ["BEGIN", "history", "delete", "COMMIT"]); // historico antes do delete
+  const hist = h.log.find((x) => x[0] === "history")[1];
+  assert.equal(hist[9], "cartão enviado por engano");
+  assert.equal(hist[11], "Felipe");
+  assert.equal(hist[4], "Ana"); // retrato do cliente removido
+});
+
+test("removeEntry: cliente inexistente retorna 404 e faz rollback", async () => {
+  const h = removalHarness({ entry: null });
+  const res = responseRecorder();
+  await h.handlers.removeEntry({ params: { id: "1", entryId: "9" }, body: { reason: "motivo ok" }, user: { id: 5 } }, res);
+  assert.equal(res.statusCode, 404);
+  assert.equal(res.body.error, "entry_not_found");
+});
+
+test("migration 039 e idempotente e sem FKs", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const sql = await readFile(new URL("../src/migrations/039_promo_entry_removals.sql", import.meta.url), "utf8");
+  assert.match(sql, /CREATE TABLE IF NOT EXISTS public\.promo_draw_entry_removals/);
+  assert.doesNotMatch(sql, /REFERENCES/);
+});

@@ -108,6 +108,14 @@ export function normalizeEntryInput(body = {}, { partial = false } = {}) {
   return out;
 }
 
+// Motivo obrigatório para remover um cliente da grade (fica no histórico).
+export function normalizeRemovalReason(raw) {
+  const reason = clean(raw);
+  if (reason.length < 3) throw new PromoValidationError("reason_required");
+  if (reason.length > 500) throw new PromoValidationError("reason_too_long");
+  return reason;
+}
+
 // Termo da busca de clientes enquanto o admin digita. Devolve null se curto demais.
 export function normalizeCustomerSearch(raw) {
   const term = clean(raw).slice(0, 80);
@@ -172,6 +180,8 @@ export const PROMO_ERROR_MESSAGES = {
   invalid_email: "E-mail inválido.",
   invalid_phone: "Telefone inválido.",
   invalid_cpf: "CPF deve ter 11 dígitos.",
+  reason_required: "Informe o motivo da remoção (mínimo 3 caracteres).",
+  reason_too_long: "O motivo é muito longo (máx. 500 caracteres).",
   invalid_user: "Cadastro de cliente inválido.",
   user_not_found: "Cadastro de cliente não encontrado.",
   notes_too_long: "A observação é muito longa.",
