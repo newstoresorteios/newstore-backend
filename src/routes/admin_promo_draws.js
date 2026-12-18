@@ -9,6 +9,7 @@ import {
   normalizeDrawInput,
   normalizeCustomerSearch,
   normalizeEntryInput,
+  normalizeRemovalReason,
 } from "../services/promoDraws.js";
 
 const router = Router();
@@ -134,7 +135,22 @@ export function createPromoAdminHandlers({ query: runQuery = query, getPool: poo
           WHERE promo_draw_id = $1 ORDER BY n ASC`,
         [id]
       );
-      return res.json({ ok: true, draw: drawResult.rows[0], entries: entries.rows || [] });
+      // Histórico de remoções: tolera a migration 039 ainda não aplicada.
+      let removals = [];
+      try {
+        const rem = await runQuery(
+          `SELECT id, n, customer_name, email, phone, reason, removed_by_name, removed_by_email, created_at
+             FROM public.promo_draw_entry_removals
+            WHERE promo_draw_id = $1
+            ORDER BY created_at DESC
+            LIMIT 50`,
+          [id]
+        );
+        removals = rem.rows || [];
+      } catch (e) {
+        if (e?.code !== "42P01") throw e;
+      }
+      return res.json({ ok: true, draw: drawResult.rows[0], entries: entries.rows || [], removals });
     } catch (error) {
       return handleFailure(res, error, "get");
     }
@@ -291,23 +307,52 @@ export function createPromoAdminHandlers({ query: runQuery = query, getPool: poo
     }
   };
 
-  const deleteEntry = async (req, res) => {
+  // Remove o cliente da grade com motivo obrigatório; guarda quem/quando/por quê.
+  const removeEntry = async (req, res) => {
     const drawId = parseId(req.params.id);
     const entryId = parseId(req.params.entryId);
     if (!drawId || !entryId) return sendError(res, 400, "invalid_id");
     try {
-      const { rowCount } = await runQuery(
-        `DELETE FROM public.promo_draw_entries WHERE id = $1 AND promo_draw_id = $2`,
-        [entryId, drawId]
-      );
-      if (!rowCount) return sendError(res, 404, "entry_not_found");
-      return res.json({ ok: true });
+      const reason = normalizeRemovalReason(req.body?.reason);
+
+      const result = await withTransaction(async (client) => {
+        const found = await client.query(
+          `SELECT ${ENTRY_COLUMNS} FROM public.promo_draw_entries
+            WHERE id = $1 AND promo_draw_id = $2 FOR UPDATE`,
+          [entryId, drawId]
+        );
+        if (!found.rows?.length) return null;
+        const entry = found.rows[0];
+
+        const adminId = req.user?.id ?? null;
+        const adminRow = adminId
+          ? (await client.query(`SELECT name, email FROM public.users WHERE id = $1`, [adminId])).rows?.[0]
+          : null;
+
+        const hist = await client.query(
+          `INSERT INTO public.promo_draw_entry_removals
+             (promo_draw_id, entry_id, n, user_id, customer_name, email, phone, cpf, notes,
+              reason, removed_by_user_id, removed_by_name, removed_by_email)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+           RETURNING id, created_at`,
+          [
+            drawId, entry.id, entry.n, entry.user_id ?? null, entry.customer_name,
+            entry.email ?? null, entry.phone ?? null, entry.cpf ?? null, entry.notes ?? null,
+            reason, adminId, adminRow?.name ?? null, adminRow?.email ?? null,
+          ]
+        );
+        await client.query(`DELETE FROM public.promo_draw_entries WHERE id = $1`, [entryId]);
+        return { removal_id: Number(hist.rows[0].id), removed_at: hist.rows[0].created_at, n: entry.n, customer_name: entry.customer_name };
+      });
+
+      if (!result) return sendError(res, 404, "entry_not_found");
+      return res.json({ ok: true, ...result });
     } catch (error) {
-      return handleFailure(res, error, "delete_entry");
+      return handleFailure(res, error, "remove_entry");
     }
   };
 
-  return { searchCustomers, listDraws, getDraw, createDraw, updateDraw, deleteDraw, addEntry, updateEntry, deleteEntry };
+  return { searchCustomers, listDraws, getDraw, createDraw, updateDraw, deleteDraw, addEntry, updateEntry, removeEntry };
 }
 
 const handlers = createPromoAdminHandlers();
@@ -320,6 +365,6 @@ router.patch("/:id", handlers.updateDraw);
 router.delete("/:id", handlers.deleteDraw);
 router.post("/:id/entries", handlers.addEntry);
 router.patch("/:id/entries/:entryId", handlers.updateEntry);
-router.delete("/:id/entries/:entryId", handlers.deleteEntry);
+router.post("/:id/entries/:entryId/remove", handlers.removeEntry);
 
 export default router;
